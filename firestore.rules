@@ -1,0 +1,263 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    function hasActivePermission(requesterId, targetId) {
+      return exists(/databases/$(database)/documents/location_permissions/$(requesterId + '__' + targetId)) &&
+             get(/databases/$(database)/documents/location_permissions/$(requesterId + '__' + targetId)).data.status == 'ACTIVE';
+    }
+
+    function isValidUser(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+             (!('email' in data) || (data.email is string && data.email.size() <= 160)) &&
+             (!('phoneNumber' in data) || (data.phoneNumber is string && data.phoneNumber.size() <= 32)) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidIdentityLookup(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+             data.identifierType in ['EMAIL', 'PHONE'] &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidLocationRequest(data) {
+      return data.requesterId is string && data.requesterId.size() >= 1 && data.requesterId.size() <= 128 &&
+             data.requesterName is string && data.requesterName.size() >= 1 && data.requesterName.size() <= 80 &&
+             data.requesterContact is string && data.requesterContact.size() >= 1 && data.requesterContact.size() <= 160 &&
+             data.targetHint is string && data.targetHint.size() >= 1 && data.targetHint.size() <= 160 &&
+             data.targetId is string && data.targetId.size() <= 128 &&
+             data.status in ['PENDING', 'APPROVED', 'DECLINED', 'EXPIRED'] &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidLocationPermission(data) {
+      return data.requesterId is string && data.requesterId.size() >= 1 && data.requesterId.size() <= 128 &&
+             data.requesterName is string && data.requesterName.size() >= 1 && data.requesterName.size() <= 80 &&
+             data.requesterContact is string && data.requesterContact.size() >= 1 && data.requesterContact.size() <= 160 &&
+             data.targetId is string && data.targetId.size() >= 1 && data.targetId.size() <= 128 &&
+             data.targetName is string && data.targetName.size() >= 1 && data.targetName.size() <= 80 &&
+             data.targetContact is string && data.targetContact.size() >= 1 && data.targetContact.size() <= 160 &&
+             data.status in ['ACTIVE', 'REVOKED'] &&
+             data.requestToken is string && data.requestToken.size() >= 12 && data.requestToken.size() <= 128 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt) &&
+             (!('revokedAt' in data) || isValidTimestamp(data.revokedAt));
+    }
+
+    function isValidLocationSession(data) {
+      return data.targetId is string && data.targetId.size() >= 1 && data.targetId.size() <= 128 &&
+             data.status in ['ACTIVE', 'STALE', 'OFFLINE', 'STOPPED'] &&
+             data.deviceId is string && data.deviceId.size() >= 1 && data.deviceId.size() <= 128 &&
+             isValidTimestamp(data.startedAt) &&
+             isValidTimestamp(data.lastUpdateAt) &&
+             isValidTimestamp(data.lastHeartbeatAt) &&
+             (!('endedAt' in data) || isValidTimestamp(data.endedAt)) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidLatestLocation(data) {
+      return data.targetId is string && data.targetId.size() >= 1 && data.targetId.size() <= 128 &&
+             data.latitude is number && data.latitude >= -90 && data.latitude <= 90 &&
+             data.longitude is number && data.longitude >= -180 && data.longitude <= 180 &&
+             data.accuracy is number && data.accuracy >= 0 && data.accuracy <= 10000 &&
+             data.speed is number && data.speed >= 0 && data.speed <= 500 &&
+             data.heading is number && data.heading >= 0 && data.heading <= 360 &&
+             data.gpsTimestamp is int && data.gpsTimestamp > 0 &&
+             data.trail is list && data.trail.size() <= 25 &&
+             (data.trail.size() == 0 || data.trail[0] is map) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    // 1. Private user profiles (owner-only PII)
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow list: if false;
+      allow create: if isSignedIn() &&
+                       isValidId(userId) &&
+                       request.auth.uid == userId &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().keys().hasAll(['userId', 'displayName', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'displayName', 'email', 'phoneNumber', 'createdAt', 'updatedAt']) &&
+                       isValidUser(incoming());
+      allow update: if isSignedIn() &&
+                       isValidId(userId) &&
+                       request.auth.uid == userId &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       isValidUser(incoming()) &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'phoneNumber', 'updatedAt']);
+      allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    // 2. Opaque SHA-256 identity lookup (exact get only, zero list enumeration)
+    match /identity_lookup/{hashId} {
+      allow get: if isSignedIn() && isValidId(hashId);
+      allow list: if false;
+      allow create: if isSignedIn() &&
+                       isValidId(hashId) &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().keys().hasAll(['userId', 'displayName', 'identifierType', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'displayName', 'identifierType', 'createdAt', 'updatedAt']) &&
+                       isValidIdentityLookup(incoming());
+      allow update: if isSignedIn() &&
+                       isValidId(hashId) &&
+                       existing().userId == request.auth.uid &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       isValidIdentityLookup(incoming()) &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'identifierType', 'updatedAt']);
+      allow delete: if isSignedIn() && isValidId(hashId) && existing().userId == request.auth.uid;
+    }
+
+    // 3. Consent link requests
+    match /location_requests/{token} {
+      allow get: if isSignedIn() && isValidId(token) && token.size() >= 12;
+      allow list: if isSignedIn() && (resource.data.requesterId == request.auth.uid || resource.data.targetId == request.auth.uid);
+      allow create: if isSignedIn() &&
+                       isValidId(token) &&
+                       token.size() >= 12 &&
+                       incoming().requesterId == request.auth.uid &&
+                       incoming().status == 'PENDING' &&
+                       incoming().keys().hasAll(['requesterId', 'requesterName', 'requesterContact', 'targetHint', 'targetId', 'status', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['requesterId', 'requesterName', 'requesterContact', 'targetHint', 'targetId', 'status', 'createdAt', 'updatedAt']) &&
+                       isValidLocationRequest(incoming());
+      allow update: if isSignedIn() &&
+                       isValidId(token) &&
+                       token.size() >= 12 &&
+                       existing().status == 'PENDING' &&
+                       incoming().requesterId == existing().requesterId &&
+                       incoming().requesterName == existing().requesterName &&
+                       incoming().requesterContact == existing().requesterContact &&
+                       incoming().targetHint == existing().targetHint &&
+                       incoming().createdAt == existing().createdAt &&
+                       isValidLocationRequest(incoming()) &&
+                       (
+                         (
+                           incoming().targetId == request.auth.uid &&
+                           incoming().status in ['APPROVED', 'DECLINED'] &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['targetId', 'status', 'updatedAt'])
+                         ) ||
+                         (
+                           existing().requesterId == request.auth.uid &&
+                           incoming().status == 'EXPIRED' &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+                         )
+                       );
+      allow delete: if isSignedIn() && isValidId(token) && existing().requesterId == request.auth.uid;
+    }
+
+    // 4. Persistent requester -> target authorization
+    match /location_permissions/{permissionId} {
+      allow get: if isSignedIn() &&
+                    isValidId(permissionId) &&
+                    (
+                      (resource == null && permissionId.matches('^' + request.auth.uid + '__[a-zA-Z0-9_\\-]+$')) ||
+                      (resource != null && (resource.data.requesterId == request.auth.uid || resource.data.targetId == request.auth.uid))
+                    );
+      allow list: if isSignedIn() && (resource.data.requesterId == request.auth.uid || resource.data.targetId == request.auth.uid);
+      allow create: if isSignedIn() &&
+                       isValidId(permissionId) &&
+                       incoming().targetId == request.auth.uid &&
+                       permissionId == (incoming().requesterId + '__' + incoming().targetId) &&
+                       incoming().status == 'ACTIVE' &&
+                       !('revokedAt' in incoming()) &&
+                       incoming().keys().hasAll(['requesterId', 'requesterName', 'requesterContact', 'targetId', 'targetName', 'targetContact', 'status', 'requestToken', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['requesterId', 'requesterName', 'requesterContact', 'targetId', 'targetName', 'targetContact', 'status', 'requestToken', 'createdAt', 'updatedAt']) &&
+                       isValidLocationPermission(incoming());
+      allow update: if isSignedIn() &&
+                       isValidId(permissionId) &&
+                       existing().targetId == request.auth.uid &&
+                       incoming().targetId == existing().targetId &&
+                       incoming().requesterId == existing().requesterId &&
+                       incoming().createdAt == existing().createdAt &&
+                       isValidLocationPermission(incoming()) &&
+                       (
+                         (
+                           incoming().status == 'REVOKED' &&
+                           'revokedAt' in incoming() &&
+                           isValidTimestamp(incoming().revokedAt) &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['status', 'revokedAt', 'updatedAt'])
+                         ) ||
+                         (
+                           incoming().status == 'ACTIVE' &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['status', 'requestToken', 'requesterName', 'requesterContact', 'targetName', 'targetContact', 'updatedAt'])
+                         )
+                       );
+      allow delete: if isSignedIn() && isValidId(permissionId) && existing().targetId == request.auth.uid;
+    }
+
+    // 5. Location sessions (gated by Active Authorization!)
+    match /location_sessions/{targetId} {
+      allow get: if isSignedIn() &&
+                    isValidId(targetId) &&
+                    (request.auth.uid == targetId || hasActivePermission(request.auth.uid, targetId));
+      allow list: if isSignedIn() && resource.data.targetId == request.auth.uid;
+      allow create: if isSignedIn() &&
+                       isValidId(targetId) &&
+                       request.auth.uid == targetId &&
+                       incoming().targetId == request.auth.uid &&
+                       incoming().keys().hasAll(['targetId', 'status', 'deviceId', 'startedAt', 'lastUpdateAt', 'lastHeartbeatAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['targetId', 'status', 'deviceId', 'startedAt', 'lastUpdateAt', 'lastHeartbeatAt', 'endedAt', 'updatedAt']) &&
+                       isValidLocationSession(incoming());
+      allow update: if isSignedIn() &&
+                       isValidId(targetId) &&
+                       request.auth.uid == targetId &&
+                       incoming().targetId == existing().targetId &&
+                       isValidLocationSession(incoming()) &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['status', 'deviceId', 'startedAt', 'lastUpdateAt', 'lastHeartbeatAt', 'endedAt', 'updatedAt']);
+      allow delete: if isSignedIn() && isValidId(targetId) && request.auth.uid == targetId;
+    }
+
+    // 6. Latest GPS locations & bounded recent trail (gated by Active Authorization!)
+    match /latest_locations/{targetId} {
+      allow get: if isSignedIn() &&
+                    isValidId(targetId) &&
+                    (request.auth.uid == targetId || hasActivePermission(request.auth.uid, targetId));
+      allow list: if isSignedIn() && resource.data.targetId == request.auth.uid;
+      allow create: if isSignedIn() &&
+                       isValidId(targetId) &&
+                       request.auth.uid == targetId &&
+                       incoming().targetId == request.auth.uid &&
+                       incoming().keys().hasAll(['targetId', 'latitude', 'longitude', 'accuracy', 'speed', 'heading', 'gpsTimestamp', 'trail', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['targetId', 'latitude', 'longitude', 'accuracy', 'speed', 'heading', 'gpsTimestamp', 'trail', 'updatedAt']) &&
+                       isValidLatestLocation(incoming());
+      allow update: if isSignedIn() &&
+                       isValidId(targetId) &&
+                       request.auth.uid == targetId &&
+                       incoming().targetId == existing().targetId &&
+                       isValidLatestLocation(incoming()) &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['latitude', 'longitude', 'accuracy', 'speed', 'heading', 'gpsTimestamp', 'trail', 'updatedAt']);
+      allow delete: if isSignedIn() && isValidId(targetId) && request.auth.uid == targetId;
+    }
+  }
+}

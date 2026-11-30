@@ -1,0 +1,6 @@
+{
+  "name": "LiveLocate",
+  "description": "Real-time location sharing, with permission. Consent-based live GPS tracking with Android Foreground Service, deep links, Google Maps, and Street View.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
